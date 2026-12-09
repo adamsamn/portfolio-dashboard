@@ -90,7 +90,8 @@ isa_status_mapping = {
     'Ll': 'Non-ISA',
     'Equiniti': 'Non-ISA',
     'M&G':'Non-ISA',
-    'T212':'Non-ISA'
+    'T212':'Non-ISA',
+    'NS&I':'Non-ISA'
 }
 
 # Add an ISA Status column to ISA_df based on the mapping
