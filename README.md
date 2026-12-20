@@ -8,8 +8,8 @@ time-series charts using Plotly.
 ## Features
 
 - Syncs with a Google Sheet via service-account API access.
-- Logs the day's total portfolio value to a "History" tab so growth can be
-  tracked over time.
+- Charts total portfolio value over time from the "History" tab, which a
+  weekly Google Apps Script fills (this app only reads it).
 - Cleans raw text and currency strings into numeric values, filters out sold
   positions, and groups holdings by Provider, Asset Class, and ISA status.
 - Pie charts for asset-class allocation, ISA vs. non-ISA split, equity
@@ -89,8 +89,9 @@ The first sheet (`sheet1`) should have these columns at minimum:
 | # of Shares | Numeric |
 | Price bought £ | Numeric |
 
-A second tab named `History` is used to log daily total values; the app
-appends a row per day.
+A second tab named `History` holds the weekly total values (columns `Date`
+and `Total Value`). It is written by a Google Apps Script in the sheet; the
+app only reads it for the chart.
 
 ## Security notes
 

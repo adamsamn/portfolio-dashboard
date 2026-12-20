@@ -55,28 +55,14 @@ Asset_class_df.loc['Total',:] = Asset_class_df.sum()
 Asset_class_df['Return'] = np.where(Asset_class_df['Initial Cost'] != 0, 
                             (Asset_class_df['Current Value'] / Asset_class_df['Initial Cost']) - 1, 0)  # Or np.nan if you'd prefer not to show 0
 
-# Update History tab with total value
+# Portfolio total shown on the dashboard
 total_value = ISA_df.loc['Total','Current Value']
 
-# Now open the "History" tab
+# Read the "History" tab for the chart. The tab is written only by the
+# weekly Apps Script (appendHoldingsValue), which skips weeks when a price
+# fails to load, so this app no longer writes to it.
 history_ws = client.open_by_key(sheet_id).worksheet("History")
-
-# Get all existing records in the "History" tab and today's date
 history_data = pd.DataFrame(history_ws.get_all_records())
-today_date = datetime.now().strftime('%Y-%m-%d')
-
-# Check if there's already an entry for today's date
-if today_date in history_data['Date'].values:
-    # If the date exists, update the current value
-    row_index = history_data[history_data['Date'] == today_date].index[0] + 2  #+2 because gspread index is 1-based, and there's a header
-    history_ws.update_cell(row_index, 2, total_value)  # Update the 'Total Value' in column 2
-else:
-    # If today's date doesn't exist, check if the last recorded total value is the same
-    if not history_data.empty and history_data.iloc[-1]['Total Value'] == total_value:
-        print("Total Value has not changed; no new entry added.")
-    else:
-        # If no entry for today and Total Value is different, append a new row
-        history_ws.append_row([today_date, total_value])
 
 ########## Streamlit App ############
 st.set_page_config(page_title='Portfolio Monitor', page_icon=':bar_chart:',layout="wide")
