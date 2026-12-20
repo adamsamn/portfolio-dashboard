@@ -103,3 +103,27 @@ app only reads it for the chart.
 - Don't add screenshots of the dashboard with real values to the repo.
 - If you add Jupyter notebooks, clear cell outputs before committing —
   outputs may contain real portfolio numbers.
+
+## Importing Trading 212 transactions
+
+`import_t212.py` adds a Trading 212 CSV export to the **Transactions** tab.
+
+```
+python import_t212.py "T212 ISA" path/to/export.csv --dry-run   # preview, writes nothing
+python import_t212.py "T212 ISA" path/to/export.csv             # write new rows
+```
+
+Use `"T212"` for the general account. Rows already on the sheet are skipped (matched on ID),
+so overlapping exports are safe. The script stops without writing if the CSV is missing a
+column it needs or contains an action type it doesn't know.
+
+## Adding rows from broker documents
+
+`add_transactions.py` adds rows prepared from contract notes, tax certificates or statements
+(II, II ISA, M&G, IE, Equiniti) to the **Transactions** tab. It checks each row (account, type,
+date, signs), skips duplicates, and sorts the tab by date after writing.
+
+```
+python add_transactions.py rows.csv --dry-run
+python add_transactions.py rows.csv            # add --update to overwrite rows whose ID exists
+```

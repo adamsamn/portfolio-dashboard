@@ -1,5 +1,5 @@
 '''This script turns a Google Sheet into an interactive Streamlit dashboard for tracking my portfolio investments.
---Syncs with Google Sheets: Connects via API to pull the latest portfolio data and logs the daily total value into a "History" tab to track growth over time.
+--Syncs with Google Sheets: Connects via API to pull the latest portfolio data and charts the weekly total values that an Apps Script records in the "History" tab.
 --Cleans the Data: Converts raw text and currency strings into math-ready numbers, filtering out any sold positions so you only see what you currently own.
 --Categorizes Holdings: groups investments by Provider (e.g., T212, Vanguard), Asset Class (Stocks, fixed income, cash etc), and Tax Status (ISA vs. Non-ISA).
 --Visualizations: total value, percentage returns, Annualised Equivalent Returns, and stock weights.'''
@@ -183,6 +183,66 @@ with col2:
     
     # Breakdown by ISA Status pie chart
     st.plotly_chart(fig_isa_status, theme="streamlit", use_container_width=True)
+
+########## Target vs actual allocation ############
+# The target weights live in the "Portfolio" tab, in the table under the
+# "Portfolio allocation" heading (rows of: bucket, weight). Edit them there.
+# Each Holdings asset class is counted towards one target bucket; classes not
+# listed here (e.g. Cash) have a target of 0%.
+ASSET_CLASS_TO_BUCKET = {
+    'Stocks': 'Stocks',
+    'RE/Infra': 'Stocks',
+    'Fixed income': 'Gilts',
+    'Commodities': 'Commodities',
+}
+
+def read_target_allocation():
+    """Read the bucket -> target weight table from the Portfolio tab."""
+    portfolio_ws = client.open_by_key(sheet_id).worksheet("Portfolio")
+    rows = portfolio_ws.get_all_values()
+    start = next(i for i, r in enumerate(rows) if r and r[0].strip() == 'Portfolio allocation')
+    targets = {}
+    for r in rows[start + 2:]:          # skip the heading and the column-title row
+        if not r or not r[0].strip():
+            break                       # the table ends at the first blank bucket
+        weight = pd.to_numeric(str(r[1]).replace('%', '').strip(), errors='coerce')
+        if pd.notna(weight):
+            targets[r[0].strip()] = weight / 100
+    return targets
+
+try:
+    target_weights = read_target_allocation()
+except (StopIteration, gspread.exceptions.WorksheetNotFound):
+    target_weights = {}
+
+if target_weights:
+    current = data[(data['Date Sold'].isna() | (data['Date Sold'] == '')) & data['Current Value'].notna()].copy()
+    current['Bucket'] = current['Asset Class'].map(ASSET_CLASS_TO_BUCKET).fillna(current['Asset Class'])
+    actual_value = current.groupby('Bucket')['Current Value'].sum()
+    portfolio_value = actual_value.sum()
+
+    buckets = list(target_weights) + [b for b in actual_value.index if b not in target_weights]
+    alloc_df = pd.DataFrame(index=buckets)
+    alloc_df['Target'] = pd.Series(target_weights).reindex(buckets).fillna(0)
+    alloc_df['Actual'] = (actual_value / portfolio_value).reindex(buckets).fillna(0)
+    alloc_df['Difference'] = alloc_df['Actual'] - alloc_df['Target']
+    alloc_df['Current Value'] = actual_value.reindex(buckets).fillna(0)
+    alloc_df['£ to reach target'] = alloc_df['Target'] * portfolio_value - alloc_df['Current Value']
+    alloc_df.index.name = 'Bucket'
+
+    st.subheader('Target vs actual allocation')
+    fig_alloc = go.Figure()
+    fig_alloc.add_trace(go.Bar(x=alloc_df.index, y=alloc_df['Target'], name='Target'))
+    fig_alloc.add_trace(go.Bar(x=alloc_df.index, y=alloc_df['Actual'], name='Actual'))
+    fig_alloc.update_layout(barmode='group', yaxis_tickformat='.0%', xaxis_title='', yaxis_title='')
+    st.plotly_chart(fig_alloc, theme="streamlit", use_container_width=True)
+    st.dataframe(alloc_df.style.format({
+        'Target': '{:.1%}', 'Actual': '{:.1%}', 'Difference': '{:+.1%}',
+        'Current Value': '£{:,.0f}', '£ to reach target': '£{:+,.0f}'}))
+    st.caption('Fixed income counts as Gilts and RE/Infra as Stocks. '
+               'Buckets with no target (such as Cash) have a target of 0%.')
+else:
+    st.info('No target allocation found under "Portfolio allocation" in the Portfolio tab.')
 
 # Filter for active (unsold) equities only
 equities_only = data[

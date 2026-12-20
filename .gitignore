@@ -1,6 +1,7 @@
 # --- Secrets — must NEVER be committed ---
 credentials.json
 .streamlit/secrets.toml
+config.local.json
 
 # --- Python ---
 __pycache__/
