@@ -102,7 +102,8 @@ def fill_ids(rows: pd.DataFrame) -> pd.DataFrame:
     rows = rows.copy()
     rows["Date"] = [(_date(d) if d else None) for d in rows["Date"]]
     rows["ID"] = [r["ID"] or default_id(r) for _, r in rows.iterrows()]
-    return rows
+    rows = rows.astype(object)
+    return rows.where(pd.notna(rows), None)  # blank dates stay None, not NaN
 
 
 def default_id(r) -> str:
@@ -185,7 +186,7 @@ def main(argv=None) -> int:
         return 0
 
     def values(r):
-        return ["" if r[c] is None else r[c] for c in SHEET_COLUMNS]
+        return ["" if r[c] is None or pd.isna(r[c]) else r[c] for c in SHEET_COLUMNS]
 
     if new:
         ws.append_rows([values(r) for r in new], value_input_option="USER_ENTERED")

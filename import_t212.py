@@ -15,15 +15,17 @@ What it does, in order:
    the "Total" column, which T212 already gives in GBP (this avoids the
    inverted exchange rates and the GBX/100 problem).
 4. Skips rows whose ID is already on the sheet, so overlapping exports are safe.
-   Cash interest is one row per account per month; if a month is already on
-   the sheet with a different total (a part-month from an earlier export),
-   it is listed as an update instead of being added twice.
+   Cash interest is one row per account per month. If a month is already on
+   the sheet with a different total, it is updated only when this CSV covers
+   every day the sheet's row covers; otherwise it is reported as NOT WRITTEN,
+   so a part-month export can never wipe out interest already recorded.
+   Export whole months to avoid this.
 5. Prints a summary and a unit check against the Holdings tab.
 
 Offline mode (used when Claude runs it in chat, where it has no credentials):
     python import_t212.py "T212 ISA" export.csv --offline \
         --existing existing.csv --holdings holdings.csv --json out.json
-  existing.csv: columns ID,Amount (from the Transactions tab)
+  existing.csv: columns ID,Amount,Account,Ticker,Units,Notes (from the Transactions tab)
   holdings.csv: columns Account,Ticker,Units (from the Holdings tab)
 """
 
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -145,7 +148,8 @@ def parse_csv(path: str | Path, account: str) -> tuple[list[dict], str]:
         add(Date=g["date"].max(), Type="Interest",
             **{"Amount £": round(g["Total"].astype(float).sum(), 2)},
             ID=f"{account}-INT-{month}",
-            Notes=f"Interest on cash, {len(g)} daily credits in {month}")
+            Notes=f"Interest on cash, {len(g)} daily credits, "
+                  f"{g['date'].min()} to {g['date'].max()}")
 
     for _, r in df[df["Action"] != "Interest on cash"].iterrows():
         typ = KNOWN_ACTIONS[r["Action"]]
@@ -194,17 +198,43 @@ def parse_csv(path: str | Path, account: str) -> tuple[list[dict], str]:
 
 
 # ---------------------------------------------------------------- comparing
-def compare(rows: list[dict], existing: dict[str, float]) -> tuple[list, list, list]:
-    """Split parsed rows into (new, interest_updates, already_there)."""
-    new, updates, dup = [], [], []
+_RANGE = re.compile(r"(\d{4}-\d{2}-\d{2}) to (\d{4}-\d{2}-\d{2})")
+
+
+def _interest_range(notes) -> tuple | None:
+    """The first and last credit dates recorded in an interest row's Notes."""
+    m = _RANGE.search(str(notes or ""))
+    return (m.group(1), m.group(2)) if m else None
+
+
+def compare(rows: list[dict], existing: dict[str, tuple]) -> tuple[list, list, list, list]:
+    """Split parsed rows into (new, interest_updates, already_there, conflicts).
+
+    existing maps ID -> (Amount £, Notes) for the rows already on the sheet.
+    A monthly interest row is only replaced when this CSV covers every day the
+    sheet's row covers; otherwise replacing it would lose interest, so the
+    month is reported as a conflict and left alone (export the whole month).
+    """
+    new, updates, dup, conflicts = [], [], [], []
     for r in rows:
         if r["ID"] not in existing:
             new.append(r)
-        elif r["Type"] == "Interest" and abs((existing[r["ID"]] or 0) - r["Amount £"]) > 0.005:
-            updates.append({**r, "old Amount £": existing[r["ID"]]})
-        else:
+            continue
+        old_amount, old_notes = existing[r["ID"]]
+        if r["Type"] != "Interest" or abs((old_amount or 0) - r["Amount £"]) <= 0.005:
             dup.append(r)
-    return new, updates, dup
+            continue
+        old_rng, new_rng = _interest_range(old_notes), _interest_range(r["Notes"])
+        covers = (old_rng and new_rng and new_rng[0] <= old_rng[0] and new_rng[1] >= old_rng[1])
+        # An old row without dates is safe to replace only by a total from the 1st of the month
+        from_month_start = (not old_rng and new_rng and new_rng[0].endswith("-01")
+                            and new_rng[0][:7] == r["ID"][-7:])
+        if covers or from_month_start:
+            updates.append({**r, "old Amount £": old_amount})
+        else:
+            conflicts.append({**r, "old Amount £": old_amount,
+                              "old range": "unknown dates" if not old_rng else " to ".join(old_rng)})
+    return new, updates, dup, conflicts
 
 
 def unit_check(all_rows: list[dict], holdings: dict[tuple, float], account: str) -> list:
@@ -223,7 +253,7 @@ def unit_check(all_rows: list[dict], holdings: dict[tuple, float], account: str)
     return out
 
 
-def summary(new, updates, dup, source) -> str:
+def summary(new, updates, dup, source, conflicts=()) -> str:
     lines = [f"Source: {source}",
              f"New rows: {len(new)}   Interest months to update: {len(updates)}   "
              f"Already on sheet: {len(dup)}"]
@@ -238,6 +268,11 @@ def summary(new, updates, dup, source) -> str:
                          f"{u:<20} £{r['Amount £']:>10,.2f}")
     for u in updates:
         lines.append(f"  update {u['ID']}: £{u['old Amount £']:.2f} -> £{u['Amount £']:.2f}")
+    for c in conflicts:
+        lines.append(f"  NOT WRITTEN {c['ID']}: the sheet has £{c['old Amount £']:.2f} "
+                     f"({c['old range']}); this CSV has £{c['Amount £']:.2f} "
+                     f"({_interest_range(c['Notes'])[0]} to {_interest_range(c['Notes'])[1]}). "
+                     "Export the whole month and import it again.")
     return "\n".join(lines)
 
 
@@ -264,7 +299,7 @@ def _read_sheet(book):
     existing, log = {}, []
     for r in recs:
         amt = _num(str(r.get("Amount £", "")).replace(",", ""))
-        existing[r["ID"]] = amt
+        existing[r["ID"]] = (amt, r.get("Notes", ""))
         units = _num(str(r.get("Units", "")).replace(",", ""))
         log.append({"Account": r["Account"], "Ticker": r["Ticker"], "Units": units})
     # Current holdings only: rows from 2 down to the first blank Provider
@@ -321,7 +356,9 @@ def main(argv=None) -> int:
         existing, log, hold = {}, [], {}
         if a.existing:
             ex = pd.read_csv(a.existing, dtype=str).fillna("")
-            existing = {r.ID: _num(r.Amount.replace(",", "")) for r in ex.itertuples()}
+            notes = ex["Notes"] if "Notes" in ex.columns else [""] * len(ex)
+            existing = {i: (_num(a.replace(",", "")), n)
+                        for i, a, n in zip(ex["ID"], ex["Amount"], notes)}
             if "Units" in ex.columns:
                 log = [{"Account": r.Account, "Ticker": r.Ticker,
                         "Units": _num(r.Units.replace(",", ""))} for r in ex.itertuples()]
@@ -334,8 +371,8 @@ def main(argv=None) -> int:
         book = _open_sheet()
         ws, existing, log, hold = _read_sheet(book)
 
-    new, updates, dup = compare(rows, existing)
-    print(summary(new, updates, dup, source))
+    new, updates, dup, conflicts = compare(rows, existing)
+    print(summary(new, updates, dup, source, conflicts))
 
     if hold:
         diffs = unit_check(log + new, hold, a.account)
@@ -345,6 +382,7 @@ def main(argv=None) -> int:
 
     if a.json:
         Path(a.json).write_text(json.dumps({"new": new, "updates": updates,
+                                            "conflicts": conflicts,
                                             "columns": SHEET_COLUMNS}, indent=1))
 
     if a.dry_run or a.offline:

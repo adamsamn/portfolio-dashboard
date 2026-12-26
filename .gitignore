@@ -44,3 +44,6 @@ Thumbs.db
 
 # --- Streamlit ---
 .streamlit/cache/
+
+# --- Broker exports (personal transaction data) ---
+*.csv

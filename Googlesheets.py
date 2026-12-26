@@ -156,27 +156,6 @@ with col1:
 
 
 with col2:
-    # Add a pie chart for 'Asset Class' excluding cash
-    non_cash_asset_classes = Asset_class_df[
-        (Asset_class_df.index != 'Total') & (Asset_class_df.index != 'Cash')
-    ]
-    fig_non_cash = px.pie(
-        non_cash_asset_classes.reset_index(),
-        values='Current Value',
-        names='Asset Class',
-        title='Breakdown excluding Cash',
-        color_discrete_sequence=px.colors.qualitative.Plotly
-    )
-    fig_non_cash.update_traces(
-        textinfo='label+percent',
-        showlegend=False,
-        texttemplate='%{label}: %{percent:.1%}',
-        textfont=dict(color='white'),
-        textposition='outside'
-    )
-    #st.text("Breakdown by Asset Class ex Cash")
-    st.plotly_chart(fig_non_cash, theme="streamlit", use_container_width=True)
-        
     # Display the portfolio table
     st.text('Provider')
     st.dataframe(ISA_df.style.format(format_dict))    
@@ -185,40 +164,43 @@ with col2:
     st.plotly_chart(fig_isa_status, theme="streamlit", use_container_width=True)
 
 ########## Target vs actual allocation ############
-# The target weights live in the "Portfolio" tab, in the table under the
-# "Portfolio allocation" heading (rows of: bucket, weight). Edit them there.
-# Each Holdings asset class is counted towards one target bucket; classes not
-# listed here (e.g. Cash) have a target of 0%.
-ASSET_CLASS_TO_BUCKET = {
-    'Stocks': 'Stocks',
-    'RE/Infra': 'Stocks',
-    'Fixed income': 'Gilts',
-    'Commodities': 'Commodities',
-}
+# Targets and expected returns live in the "Portfolio" tab, in the table under
+# the "Target Allocation" heading (columns: asset class, weight, amount,
+# expected return). Edit them there. The asset class names must match the
+# "Asset Class" column of the Holdings tab; a class with no row there has a
+# target of 0%.
 
 def read_target_allocation():
-    """Read the bucket -> target weight table from the Portfolio tab."""
+    """Read the "Target Allocation" table from the Portfolio tab.
+
+    Returns two dicts: bucket -> target weight, and bucket -> expected return
+    (column D, "Expected return"). Values are read unformatted, so 73.5% stays
+    0.735 rather than the rounded "74%" shown in the sheet.
+    """
     portfolio_ws = client.open_by_key(sheet_id).worksheet("Portfolio")
-    rows = portfolio_ws.get_all_values()
-    start = next(i for i, r in enumerate(rows) if r and r[0].strip() == 'Portfolio allocation')
-    targets = {}
+    rows = portfolio_ws.get_all_values(value_render_option='UNFORMATTED_VALUE')
+    start = next(i for i, r in enumerate(rows) if r and str(r[0]).strip().lower() == 'target allocation')
+    targets, expected = {}, {}
     for r in rows[start + 2:]:          # skip the heading and the column-title row
-        if not r or not r[0].strip():
+        if not r or not str(r[0]).strip():
             break                       # the table ends at the first blank bucket
-        weight = pd.to_numeric(str(r[1]).replace('%', '').strip(), errors='coerce')
+        bucket = str(r[0]).strip()
+        weight = pd.to_numeric(r[1] if len(r) > 1 else None, errors='coerce')
+        ret = pd.to_numeric(r[3] if len(r) > 3 else None, errors='coerce')
         if pd.notna(weight):
-            targets[r[0].strip()] = weight / 100
-    return targets
+            targets[bucket] = weight
+        if pd.notna(ret):
+            expected[bucket] = ret
+    return targets, expected
 
 try:
-    target_weights = read_target_allocation()
+    target_weights, expected_returns = read_target_allocation()
 except (StopIteration, gspread.exceptions.WorksheetNotFound):
-    target_weights = {}
+    target_weights, expected_returns = {}, {}
 
 if target_weights:
     current = data[(data['Date Sold'].isna() | (data['Date Sold'] == '')) & data['Current Value'].notna()].copy()
-    current['Bucket'] = current['Asset Class'].map(ASSET_CLASS_TO_BUCKET).fillna(current['Asset Class'])
-    actual_value = current.groupby('Bucket')['Current Value'].sum()
+    actual_value = current.groupby('Asset Class')['Current Value'].sum()
     portfolio_value = actual_value.sum()
 
     buckets = list(target_weights) + [b for b in actual_value.index if b not in target_weights]
@@ -228,21 +210,45 @@ if target_weights:
     alloc_df['Difference'] = alloc_df['Actual'] - alloc_df['Target']
     alloc_df['Current Value'] = actual_value.reindex(buckets).fillna(0)
     alloc_df['£ to reach target'] = alloc_df['Target'] * portfolio_value - alloc_df['Current Value']
-    alloc_df.index.name = 'Bucket'
+    alloc_df.index.name = 'Asset class'
+
+    alloc_df['Expected return'] = pd.Series(expected_returns).reindex(buckets)
+
+    # Portfolio expected return = sum of (weight x expected return), for the
+    # target and the actual weights. Shown as the last row of the table.
+    exp_target = (alloc_df['Target'] * alloc_df['Expected return']).sum()
+    exp_actual = (alloc_df['Actual'] * alloc_df['Expected return']).sum()
+    alloc_df.loc['Expected return'] = {
+        'Target': exp_target, 'Actual': exp_actual, 'Difference': exp_actual - exp_target}
+
+    # Format every cell as text here, so missing values show as empty cells
+    # (Streamlit displays them as None/<NA> otherwise).
+    def fmt(value, spec):
+        return '' if pd.isna(value) else spec(value)
+
+    pct1 = lambda v: f'{v:.1%}'
+    pct2 = lambda v: f'{v:.2%}'
+    gbp_signed = lambda v: f"{'+' if v >= 0 else '-'}£{abs(v):,.0f}"
+    formats = {
+        'Target': pct1, 'Actual': pct1, 'Difference': lambda v: f'{v:+.1%}',
+        'Current Value': lambda v: f'£{v:,.0f}', '£ to reach target': gbp_signed,
+        'Expected return': pct1,
+    }
+    display_df = pd.DataFrame(
+        {col: [fmt(v, formats[col]) for v in alloc_df[col]] for col in alloc_df.columns},
+        index=alloc_df.index)
+    # The expected return row uses two decimals
+    for col, spec in {'Target': pct2, 'Actual': pct2, 'Difference': lambda v: f'{v:+.2%}'}.items():
+        display_df.loc['Expected return', col] = fmt(alloc_df.loc['Expected return', col], spec)
+
+    styled = (display_df.style
+        .set_properties(**{'text-align': 'right'})
+        .set_properties(subset=pd.IndexSlice['Expected return', :], **{'font-weight': 'bold'}))
 
     st.subheader('Target vs actual allocation')
-    fig_alloc = go.Figure()
-    fig_alloc.add_trace(go.Bar(x=alloc_df.index, y=alloc_df['Target'], name='Target'))
-    fig_alloc.add_trace(go.Bar(x=alloc_df.index, y=alloc_df['Actual'], name='Actual'))
-    fig_alloc.update_layout(barmode='group', yaxis_tickformat='.0%', xaxis_title='', yaxis_title='')
-    st.plotly_chart(fig_alloc, theme="streamlit", use_container_width=True)
-    st.dataframe(alloc_df.style.format({
-        'Target': '{:.1%}', 'Actual': '{:.1%}', 'Difference': '{:+.1%}',
-        'Current Value': '£{:,.0f}', '£ to reach target': '£{:+,.0f}'}))
-    st.caption('Fixed income counts as Gilts and RE/Infra as Stocks. '
-               'Buckets with no target (such as Cash) have a target of 0%.')
+    st.table(styled)
 else:
-    st.info('No target allocation found under "Portfolio allocation" in the Portfolio tab.')
+    st.info('No target allocation found under "Target Allocation" in the Portfolio tab.')
 
 # Filter for active (unsold) equities only
 equities_only = data[
@@ -275,11 +281,5 @@ fig_equities_weight.update_traces(
 # Show Stocks only pie chart in Streamlit
 st.plotly_chart(fig_equities_weight, theme="streamlit", use_container_width=True)
 
-
-# Display the entire data DataFrame in Streamlit
-st.subheader("Data DataFrame")
-#st.dataframe(ISA_df.style.format(format_dict))
-
-st.dataframe(data)
 
 # Run with: streamlit run Googlesheets.py
